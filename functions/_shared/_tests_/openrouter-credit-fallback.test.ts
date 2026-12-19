@@ -1,0 +1,173 @@
+/**
+ * Deno tests for Deep Writer's retry of an OpenRouter phase refused for credit (#1856), through
+ * `callModel` and `streamToClient` (model-calling.ts).
+ *
+ * Run locally with:
+ *   deno test --node-modules-dir=none --allow-env --allow-net \
+ *     supabase/functions/_shared/_tests_/openrouter-credit-fallback.test.ts
+ *
+ * A plain OpenRouter slot whose model thinks unasked is sent only `{ allowanceRatio, maxOutput? }`
+ * (#106, #1847), and `maxTokensForSlot` pads its phase by that ratio: a 1500-token phase at ratio
+ * 19 goes out as 30000. OpenRouter prices a request at its `max_tokens` before running it, so a
+ * low balance answers 402. The browser sends such a request once more without the room
+ * (`sendWithCreditFallback`, #1844); these pin that the server now does the same, and only there.
+ *
+ * `globalThis.fetch` is ASSIGNED and restored in a `finally`, like its neighbours. The slots are
+ * `openrouter:`, which reads no env, and `SELF_HOSTED` is saved and restored all the same.
+ */
+
+import { assertEquals, assertRejects } from 'https://deno.land/std@0.224.0/assert/mod.ts';
+import { callModel, streamToClient, type SlotTuning } from '../model-calling.ts';
+import { UpstreamError } from '../api-errors.ts';
+
+const SLOT = 'openrouter:moonshotai/kimi-k3.1-pro';
+/** A plan phase (1500) on a model that thinks unasked at max: 1500 + min(1500 × 19, 32000) = 30000. */
+const PLAIN = { maxTokens: 1500, temperature: 0.7, allowanceRatio: 19, fromSlotMap: true } satisfies SlotTuning & { maxTokens: number; temperature: number };
+
+function refusal(metadata: Record<string, unknown> | undefined, message = 'This request requires more credits, or fewer max_tokens. You requested up to 30000 tokens, but can only afford 900.'): Response {
+  return new Response(JSON.stringify({ error: { code: 402, message, ...(metadata ? { metadata } : {}) } }), { status: 402 });
+}
+
+const CREDITS = { limit_source: 'openrouter_credits' };
+
+function answer(content: string): Response {
+  return new Response(JSON.stringify({
+    choices: [{ message: { content }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 10, completion_tokens: 5 },
+  }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+}
+
+function stream(content: string): Response {
+  const frames = [
+    `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n`,
+    `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } })}\n`,
+    'data: [DONE]\n',
+  ];
+  return new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const f of frames) controller.enqueue(new TextEncoder().encode(f));
+      controller.close();
+    },
+  }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+}
+
+/**
+ * Answer each request with the next of `responses`, recording every `max_tokens` sent. Returns them.
+ * Running out of answers is a failure of the test, not a hang: a third request gets a 500.
+ */
+async function withFetch(responses: Response[], fn: () => Promise<void>): Promise<number[]> {
+  const realFetch = globalThis.fetch;
+  const savedSelfHosted = Deno.env.get('SELF_HOSTED');
+  const sent: number[] = [];
+  globalThis.fetch = (_input: string | URL | Request, init?: RequestInit) => {
+    sent.push((JSON.parse(String(init?.body ?? '{}')) as { max_tokens: number }).max_tokens);
+    return Promise.resolve(responses.shift() ?? new Response('no more answers', { status: 500 }));
+  };
+  try {
+    await fn();
+  } finally {
+    globalThis.fetch = realFetch;
+    if (savedSelfHosted === undefined) Deno.env.delete('SELF_HOSTED');
+    else Deno.env.set('SELF_HOSTED', savedSelfHosted);
+  }
+  return sent;
+}
+
+async function balanceLow(promise: Promise<unknown>): Promise<void> {
+  const err = await assertRejects(() => promise, UpstreamError);
+  assertEquals(err.code, 'provider-balance-low');
+}
+
+Deno.test('callModel: a plain thinks-unasked slot refused for credit is sent again at the unpadded budget, and succeeds', async () => {
+  let content = '';
+  const sent = await withFetch([refusal(CREDITS), answer('the plan')], async () => {
+    content = (await callModel(SLOT, 'sys', 'user', PLAIN, 'sk-or')).content;
+  });
+  assertEquals(sent, [30000, 1500]);
+  assertEquals(content, 'the plan');
+});
+
+Deno.test('callModel: the size OpenRouter says it can afford is used when it is above the unpadded budget', async () => {
+  // No `limit_source`: the older body shape, read by its wording, as the browser does.
+  const words = 'This request requires more credits, or fewer max_tokens. You requested up to 30000 tokens, but can only afford 4100.';
+  const sent = await withFetch([refusal(undefined, words), answer('the plan')], async () => {
+    await callModel(SLOT, 'sys', 'user', PLAIN, 'sk-or');
+  });
+  assertEquals(sent, [30000, 4100]);
+});
+
+Deno.test('callModel: an in-flight budget 402 is not retried, and stays provider-balance-low', async () => {
+  const sent = await withFetch([refusal({ limit_source: 'openrouter_in_flight_budget' }), answer('never read')], async () => {
+    await balanceLow(callModel(SLOT, 'sys', 'user', PLAIN, 'sk-or'));
+  });
+  assertEquals(sent, [30000]);
+});
+
+Deno.test('callModel: a :reasoning slot the author opted into is not retried', async () => {
+  const reasoning = { ...PLAIN, upstreamModel: 'moonshotai/kimi-k3.1-pro', reasoning: { effort: 'max' as const } };
+  const sent = await withFetch([refusal(CREDITS), answer('never read')], async () => {
+    await balanceLow(callModel('openrouter:moonshotai/kimi-k3.1-pro:reasoning', 'sys', 'user', reasoning, 'sk-or'));
+  });
+  assertEquals(sent, [30000]);
+});
+
+Deno.test('callModel: a second refusal is not retried again, and stays provider-balance-low', async () => {
+  const sent = await withFetch([refusal(CREDITS), refusal(CREDITS), answer('never read')], async () => {
+    await balanceLow(callModel(SLOT, 'sys', 'user', PLAIN, 'sk-or'));
+  });
+  assertEquals(sent, [30000, 1500]);
+});
+
+Deno.test('callModel: a flat OpenRouter slot (no ratio) refused for credit is not retried', async () => {
+  const sent = await withFetch([refusal(CREDITS), answer('never read')], async () => {
+    await balanceLow(callModel(SLOT, 'sys', 'user', { maxTokens: 1500, temperature: 0.7 }, 'sk-or'));
+  });
+  assertEquals(sent, [1500]);
+});
+
+Deno.test('callModel: another provider\'s padded slot is not retried, whatever its 402 says', async () => {
+  // NanoGPT pads its phases too (1500 → 3000), and answers a spent balance with a 402: that one
+  // is the author's balance, not a price OpenRouter put on this one request.
+  const sent = await withFetch([refusal(CREDITS), answer('never read')], async () => {
+    await balanceLow(callModel('nanogpt:moonshotai/kimi-k3', 'sys', 'user', { maxTokens: 1500, temperature: 0.7, fromSlotMap: true }, 'nk'));
+  });
+  assertEquals(sent, [3000]);
+});
+
+Deno.test('streamToClient: a plain thinks-unasked slot refused for credit streams the retry at the unpadded budget', async () => {
+  let content = '';
+  const writer = new WritableStream<Uint8Array>().getWriter();
+  const sent = await withFetch([refusal(CREDITS), stream('the draft')], async () => {
+    content = (await streamToClient(writer, SLOT, 'sys', 'user', null, PLAIN, 'sk-or')).content;
+  });
+  await writer.close().catch(() => { /* nothing read it */ });
+  assertEquals(sent, [30000, 1500]);
+  assertEquals(content, 'the draft');
+});
+
+Deno.test('callModel: no retry where the model ceiling left the phase no room to take back', async () => {
+  // Held to a listed `max_completion_tokens` of 1500, the padded total is the budget itself.
+  const sent = await withFetch([refusal(CREDITS), answer('never read')], async () => {
+    await balanceLow(callModel(SLOT, 'sys', 'user', { ...PLAIN, maxOutput: 1500 }, 'sk-or'));
+  });
+  assertEquals(sent, [1500]);
+});
+
+Deno.test('callModel: a phase aborted while the refusal came back sends no retry', async () => {
+  // The watchdog fires between the 402 and the retry. `fetchWithTimeout` only listens for a later
+  // abort, so a retry sent now would go out unaborted, past the phase's own deadline.
+  const watchdog = new AbortController();
+  const refused = refusal(CREDITS);
+  const sent = await withFetch([refused, answer('never read')], async () => {
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (input: string | URL | Request, init?: RequestInit) => {
+      const response = realFetch(input, init);
+      watchdog.abort();
+      return response;
+    };
+    const err = await callModel(SLOT, 'sys', 'user', PLAIN, 'sk-or', undefined, 30_000, watchdog.signal)
+      .then(() => null, (e: unknown) => e);
+    assertEquals(err instanceof DOMException && err.name, 'AbortError');
+  });
+  assertEquals(sent, [30000]);
+});
